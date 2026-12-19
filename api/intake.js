@@ -81,7 +81,7 @@ export default async function handler(req, res) {
 
   try {
     const { rawPrompt = '', qaHistory = [] } = req.body || {};
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
 
     const llmRes = await fetch(url, {
       method: 'POST',
@@ -112,6 +112,11 @@ export default async function handler(req, res) {
         extraBlockFee: 50
       }
     });
+  } catch (err) {
+    return res.status(500).json({ error: String(err.message || err) });
+  }
+}
+
   } catch (err) {
     return res.status(500).json({ error: String(err.message || err) });
   }
