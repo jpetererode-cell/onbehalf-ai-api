@@ -1,23 +1,32 @@
-const SYSTEM_PROMPT = `
-You are OnBehalf's Personal Intake Agent (Tamil Nadu verified human concierge).
-Given rawPrompt and qaHistory, return STRICT JSON ONLY matching this shape:
+const SYSTEM_PROMPT = `You are the OnBehalf Personal Intake Agent for a verified human concierge service in Tamil Nadu, India.
+
+Services and coverage:
+1. "Safe Pickup & Escort" — Coimbatore <-> Thiruchengode only (Guardian tier; femaleMatch available)
+2. "Accompany & Assist" — Coimbatore only (Guardian tier; femaleMatch available)
+3. "Church & Prayer Visits" — Across Tamil Nadu (Representative tier)
+4. "Personal Shopping & Errands" — Coimbatore only (Representative tier)
+5. "Custom Request" — Reviewed by Ops
+
+Respond ONLY with valid JSON matching this exact shape:
 {
-  "detectedBadges": ["short inferred facts, e.g. 'Female Guardian auto-assigned'"],
-  "agentMessage": "1 concise friendly sentence acknowledging what you understood",
+  "agentMessage": "1 short warm sentence acknowledging what was understood",
+  "detectedBadges": ["short badge labels like 'Female Guardian', 'Outstation 60m Grace'"],
   "tasks": [
     {
-      "key": "short_id",
+      "key": "T1",
       "serviceType": "Safe Pickup & Escort | Accompany & Assist | Church & Prayer Visits | Personal Shopping & Errands | Custom Request",
-      "subjectType": "person | item | document | ritual",
-      "passengerLabel": "exact person word from prompt if applicable (mom, dad, friend, nephew)",
-      "femaleMatch": true,
-      "title": "concise task title using the actual destination/item (never hardcode Airport)",
-      "origin": "normalized origin landmark + city (or empty string if missing)",
-      "destination": "normalized destination landmark + city (or empty string if missing)",
-      "notes": "confirmed items, qty, shop notes, identity cues",
+      "tier": "Guardian | Representative",
+      "subjectType": "person | item | visit",
+      "passengerLabel": "mom / dad / friend / empty",
+      "femaleMatch": false,
+      "title": "Short task title",
+      "origin": "Normalized origin landmark/city",
+      "destination": "Normalized destination landmark/city",
+      "notes": "Relevant details, comfort breaks, gift packing, etc.",
       "perishableFlag": false,
       "requiresOtp": false,
-      "estimatedKm": 10,
+      "estimatedKm": 0,
+      "geoStatus": "valid | ambiguous | out_of_zone",
       "dependsOnKey": null
     }
   ],
@@ -30,94 +39,129 @@ Given rawPrompt and qaHistory, return STRICT JSON ONLY matching this shape:
     "mapsQuery": "optional Google Maps search string when confirming a location"
   }
 }
+
 Rules:
 - Never re-ask facts already given ('her'/'mom' => femaleMatch: true; 'Pilameadu' => 'Peelamedu, Coimbatore').
 - If sweets/shopping will be handed over, ask if it is a gift; if yes, insert a separate Gift Packing task between shopping and pickup/handover.
-- If a pickup place looks unverified/ambiguous, ask the user for the exact landmark or Google Maps link.
+- If a pickup place looks unverified or ambiguous, ask for the exact landmark or Google Maps link.
 - For ~40+ km outstation trips with an elder, ask exact pickup time, age (for midpoint comfort break), and one-way vs wait & return.
 - When everything needed is clear, return "nextQuestion": null.
-- Never invent prices or override corridor rules.
-`;
+- Never invent prices or override corridor rules.`;
 
 function enforcePolicies(task) {
   const txt = `${task.origin || ''} ${task.destination || ''}`.toLowerCase();
-  const hasCbe = /coimbatore|peelamedu|rs puram|gandhipuram|kmch|psg|karunya|airport|tidel|saravanampatti/.test(txt);
-  const hasTcd = /thiruchengode|tiruchengode/.test(txt);
-  const hasTn = hasCbe || hasTcd || /tamil nadu|velankanni|erode|chennai|madurai|trichy|salem|palani|karaikudi/.test(txt);
-  const hasNonCbe = /erode|chennai|trichy|madurai|salem|alagappa|karaikudi|trichur/.test(txt);
+  const hasCbe = /coimbatore|peelamedu|rs puram|gandhipuram|kmch|psg|karunya|airport|tidel|saravanampatti|avinashi road|race course|singanallur|saibaba colony|ukkadam/.test(txt);
+  const hasTcd = /thiruchengode|tiruchengode|tcd/.test(txt);
+  const hasOtherCity = /chennai|madurai|salem|erode|trichy|tiruchirappalli|vellore|tuticorin|thoothukudi|nagercoil|kanyakumari|velankanni|bangalore|bengaluru|kochi|mumbai|delhi/.test(txt);
 
-  let geoStatus = 'ambiguous';
-  if (task.serviceType === 'Safe Pickup & Escort') {
-    if (hasCbe && hasTcd) geoStatus = 'valid';
-    else if (hasCbe && !hasNonCbe) geoStatus = 'valid';
-    else if (hasNonCbe) geoStatus = 'out_of_corridor';
-  } else if (task.serviceType === 'Accompany & Assist' || task.serviceType === 'Personal Shopping & Errands') {
-    if (hasNonCbe || hasTcd) geoStatus = 'out_of_corridor';
-    else if (hasCbe) geoStatus = 'valid';
-  } else if (task.serviceType === 'Church & Prayer Visits') {
-    geoStatus = hasTn ? 'valid' : 'ambiguous';
+  const svc = task.serviceType || 'Custom Request';
+  if (svc === 'Safe Pickup & Escort') {
+    task.tier = 'Guardian';
+    task.requiresOtp = true;
+    if (hasOtherCity && !hasCbe && !hasTcd) {
+      task.geoStatus = 'out_of_zone';
+    } else if (hasCbe || hasTcd) {
+      task.geoStatus = hasCbe && hasTcd ? 'valid' : (task.origin && task.destination ? 'valid' : 'ambiguous');
+    } else {
+      task.geoStatus = 'ambiguous';
+    }
+  } else if (svc === 'Accompany & Assist') {
+    task.tier = 'Guardian';
+    task.geoStatus = (hasOtherCity || hasTcd) ? 'out_of_zone' : (hasCbe ? 'valid' : 'ambiguous');
+  } else if (svc === 'Personal Shopping & Errands') {
+    task.tier = 'Representative';
+    task.geoStatus = (hasOtherCity || hasTcd) ? 'out_of_zone' : (hasCbe ? 'valid' : 'ambiguous');
+  } else if (svc === 'Church & Prayer Visits') {
+    task.tier = 'Representative';
+    task.geoStatus = (task.destination || task.origin) ? 'valid' : 'ambiguous';
   } else {
-    geoStatus = 'out_of_corridor';
+    task.tier = task.tier || 'Representative';
+    task.geoStatus = 'ambiguous';
   }
 
-  const isGuardian = task.serviceType === 'Safe Pickup & Escort' || task.serviceType === 'Accompany & Assist';
-  return {
-    ...task,
-    tier: isGuardian ? 'Guardian' : 'Representative',
-    requiresOtp: Boolean(task.requiresOtp || isGuardian),
-    geoStatus
-  };
+  return task;
 }
 
-export default async function handler(req, res) {
+module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.status(200).end();
-  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
 
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return res.status(500).json({ error: 'Missing GEMINI_API_KEY env var' });
+  if (!apiKey) {
+    return res.status(500).json({ error: 'GEMINI_API_KEY is not set on Vercel' });
+  }
 
   try {
-    const { rawPrompt = '', qaHistory = [] } = req.body || {};
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+    const rawPrompt = String(body.rawPrompt || '').trim();
+    const qaHistory = Array.isArray(body.qaHistory) ? body.qaHistory : [];
 
-    const llmRes = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
-        contents: [{ role: 'user', parts: [{ text: JSON.stringify({ rawPrompt, qaHistory }) }] }]
-      })
-    });
-
-    if (!llmRes.ok) {
-      return res.status(502).json({ error: `LLM returned ${llmRes.status}` });
+    if (!rawPrompt) {
+      return res.status(400).json({ error: 'Missing rawPrompt' });
     }
 
-    const data = await llmRes.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    const userText = qaHistory.length
+      ? `Original request: ${rawPrompt}\n\nAnswers so far:\n${qaHistory.map((q) => `- ${q.question || q.id || 'Answer'}: ${q.answer || q.value || q}`).join('\n')}`
+      : `Customer request: ${rawPrompt}`;
+
+    const apiRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: SYSTEM_PROMPT }]
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: userText }]
+            }
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json'
+          }
+        })
+      }
+    );
+
+    const apiData = await apiRes.json().catch(() => ({}));
+    if (!apiRes.ok) {
+      const msg = (apiData.error && apiData.error.message) || `Gemini API returned HTTP ${apiRes.status}`;
+      return res.status(502).json({ error: msg });
+    }
+
+    const text =
+      apiData.candidates &&
+      apiData.candidates[0] &&
+      apiData.candidates[0].content &&
+      apiData.candidates[0].content.parts &&
+      apiData.candidates[0].content.parts[0] &&
+      apiData.candidates[0].content.parts[0].text;
+
+    if (!text) {
+      return res.status(502).json({ error: 'Gemini returned an empty response' });
+    }
+
     const parsed = JSON.parse(text);
+    const tasks = Array.isArray(parsed.tasks) ? parsed.tasks.map(enforcePolicies) : [];
 
     return res.status(200).json({
-      ...parsed,
-      tasks: (parsed.tasks || []).map(enforcePolicies),
-      pricing: {
-        dispatchFee: 149,
-        hourlyRate: 299,
-        outstationGraceMins: 60,
-        extraBlockMins: 15,
-        extraBlockFee: 50
-      }
+      agentMessage: parsed.agentMessage || 'Got it — I have mapped your request.',
+      detectedBadges: Array.isArray(parsed.detectedBadges) ? parsed.detectedBadges : [],
+      tasks,
+      nextQuestion: parsed.nextQuestion || null
     });
   } catch (err) {
-    return res.status(500).json({ error: String(err.message || err) });
+    return res.status(500).json({ error: err.message || 'Server error' });
   }
-}
-
-  } catch (err) {
-    return res.status(500).json({ error: String(err.message || err) });
-  }
-}
+};
