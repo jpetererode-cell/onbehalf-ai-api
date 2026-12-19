@@ -1,3 +1,10 @@
+const MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite'
+];
+
 const SYSTEM_PROMPT = `You are the OnBehalf Personal Intake Agent for a verified human concierge service in Tamil Nadu, India.
 
 Services and coverage:
@@ -82,6 +89,57 @@ function enforcePolicies(task) {
   return task;
 }
 
+async function callGeminiWithFallback(apiKey, userText) {
+  let lastError = 'All Gemini models are temporarily busy';
+
+  for (const model of MODELS) {
+    const apiRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: SYSTEM_PROMPT }]
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: userText }]
+            }
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json'
+          }
+        })
+      }
+    );
+
+    const apiData = await apiRes.json().catch(() => ({}));
+    if (apiRes.ok) {
+      const text =
+        apiData.candidates &&
+        apiData.candidates[0] &&
+        apiData.candidates[0].content &&
+        apiData.candidates[0].content.parts &&
+        apiData.candidates[0].content.parts[0] &&
+        apiData.candidates[0].content.parts[0].text;
+      if (text) {
+        return { text, model };
+      }
+      lastError = `${model} returned an empty response`;
+      continue;
+    }
+
+    lastError = (apiData.error && apiData.error.message) || `${model} returned HTTP ${apiRes.status}`;
+    if (apiRes.status !== 503 && apiRes.status !== 429 && apiRes.status !== 404) {
+      break;
+    }
+  }
+
+  throw new Error(lastError);
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -112,46 +170,7 @@ module.exports = async function handler(req, res) {
       ? `Original request: ${rawPrompt}\n\nAnswers so far:\n${qaHistory.map((q) => `- ${q.question || q.id || 'Answer'}: ${q.answer || q.value || q}`).join('\n')}`
       : `Customer request: ${rawPrompt}`;
 
-    const apiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
-          },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: userText }]
-            }
-          ],
-          generationConfig: {
-            responseMimeType: 'application/json'
-          }
-        })
-      }
-    );
-
-    const apiData = await apiRes.json().catch(() => ({}));
-    if (!apiRes.ok) {
-      const msg = (apiData.error && apiData.error.message) || `Gemini API returned HTTP ${apiRes.status}`;
-      return res.status(502).json({ error: msg });
-    }
-
-    const text =
-      apiData.candidates &&
-      apiData.candidates[0] &&
-      apiData.candidates[0].content &&
-      apiData.candidates[0].content.parts &&
-      apiData.candidates[0].content.parts[0] &&
-      apiData.candidates[0].content.parts[0].text;
-
-    if (!text) {
-      return res.status(502).json({ error: 'Gemini returned an empty response' });
-    }
-
+    const { text } = await callGeminiWithFallback(apiKey, userText);
     const parsed = JSON.parse(text);
     const tasks = Array.isArray(parsed.tasks) ? parsed.tasks.map(enforcePolicies) : [];
 
@@ -162,6 +181,6 @@ module.exports = async function handler(req, res) {
       nextQuestion: parsed.nextQuestion || null
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Server error' });
+    return res.status(502).json({ error: err.message || 'Server error' });
   }
 };
